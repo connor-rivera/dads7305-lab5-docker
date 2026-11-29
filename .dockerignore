@@ -1,0 +1,10 @@
+.git
+.github
+.venv
+__pycache__/
+*.pyc
+*.keras
+*.tar
+.DS_Store
+README.md
+HOWTO
