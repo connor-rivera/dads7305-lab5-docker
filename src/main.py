@@ -9,16 +9,21 @@ import os
 
 import numpy as np
 from flask import Flask, jsonify, render_template, request
-from tensorflow import keras
+from ai_edge_litert.interpreter import Interpreter
 
-MODEL_PATH = os.environ.get("MODEL_PATH", "model/iris.keras")
+MODEL_PATH = os.environ.get("MODEL_PATH", "model/iris.tflite")
 FEATURES = ["sepal_length", "sepal_width",
             "petal_length", "petal_width"]
 CLASSES = ["Setosa", "Versicolor", "Virginica"]
 
 app = Flask(__name__, static_folder="statics")
-# Loaded once when the server starts, not per request
-model = keras.models.load_model(MODEL_PATH)
+# Loaded once per worker when the server starts. Each gunicorn
+# sync worker handles one request at a time, so one shared
+# interpreter per worker is safe.
+interpreter = Interpreter(model_path=MODEL_PATH)
+interpreter.allocate_tensors()
+IN = interpreter.get_input_details()[0]["index"]
+OUT = interpreter.get_output_details()[0]["index"]
 
 
 def read_features(data):
@@ -54,7 +59,9 @@ def predict():
         x = read_features(data)
     except ValueError as e:
         return jsonify(error=str(e)), 400
-    probs = model.predict(x, verbose=0)[0]
+    interpreter.set_tensor(IN, x)
+    interpreter.invoke()
+    probs = interpreter.get_tensor(OUT)[0]
     i = int(np.argmax(probs))
     return jsonify(predicted_class=CLASSES[i],
                    confidence=round(float(probs[i]), 3))
