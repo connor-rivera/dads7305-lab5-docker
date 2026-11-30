@@ -1,40 +1,46 @@
+# Train -> hand off through a volume -> serve -> smoke test.
+# Each service starts only when the one before it is ready.
 services:
-  # Service 1: Train the model
-  model-training:
-    image: python:3.10-slim
-    container_name: ml_trainer
-    working_dir: /app
+  # One-shot job: retrains and writes iris.tflite to the volume
+  trainer:
+    build:
+      context: .
+      target: train
+    image: iris-lab5-train
+    command: ["python", "model_training.py"]
+    environment:
+      MODEL_DIR: /models
     volumes:
-      - ./src:/app/src
-      - ./requirements.txt:/app/requirements.txt
-      - model_exchange:/exchange   # Shared volume mount
-    # Run training -> Copy result to shared folder
-    command: >
-      sh -c "pip install -r requirements.txt &&
-             python src/model_training.py &&
-             cp my_model.keras /exchange/my_model.keras"
+      - models:/models
 
-  # Service 2: Serve the model
+  # Web server: reads the model the trainer just wrote
   serving:
-    image: python:3.10-slim
-    container_name: ml_serving
-    working_dir: /app
-    ports:
-      - "80:80"
+    build:
+      context: .
+      target: serve
+    image: iris-lab5-serve
+    environment:
+      MODEL_PATH: /models/iris.tflite
     volumes:
-      - ./src:/app/src
-      - ./requirements.txt:/app/requirements.txt
-      - ./src/templates:/app/templates
-      - ./src/statics:/app/statics
-      - model_exchange:/exchange   # Shared volume mount
+      - models:/models:ro  # read-only: serving can't change it
+    ports:
+      - "80:8080"  # your port 80 -> container port 8080
     depends_on:
-      model-training:
+      trainer:
         condition: service_completed_successfully
-    # Copy result FROM shared folder -> Run server
-    command: >
-      sh -c "pip install --trusted-host pypi.python.org -r requirements.txt &&
-             cp /exchange/my_model.keras ./my_model.keras &&
-             python src/main.py"
+    restart: unless-stopped
+
+  # Runs once the server reports healthy, then exits 0 or 1
+  smoke-test:
+    image: python:3.11-slim
+    command: ["python", "/tests/smoke_test.py"]
+    environment:
+      BASE_URL: http://serving:8080
+    volumes:
+      - ./tests:/tests:ro
+    depends_on:
+      serving:
+        condition: service_healthy
 
 volumes:
-  model_exchange:
+  models:
