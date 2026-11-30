@@ -1,0 +1,35 @@
+name: Build and smoke test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:  # adds a "Run workflow" button
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      # Builds both stages; training + the accuracy gate run here
+      - name: Build images and start the stack
+        run: docker compose up -d --build --wait --wait-timeout 300 serving
+
+      - name: Show training result
+        run: docker compose logs trainer
+
+      - name: Smoke test
+        run: docker compose run --rm smoke-test
+
+      - name: Serving image size
+        run: docker images iris-lab5-serve
+
+      - name: Dump logs on failure
+        if: failure()
+        run: docker compose logs
+
+      - name: Tear down
+        if: always()
+        run: docker compose down -v
