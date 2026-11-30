@@ -37,7 +37,7 @@ The `Dockerfile` has two stages. The **train** stage installs TensorFlow, trains
 I ran the original lab unchanged first (commit `a054063`). It had these problems:
 
 1. **The web page could not be reached.** Flask listened on port **4000**, but the Dockerfile and Compose published port **80**. Opening http://localhost gave a blank page (connection reset).
-2. **Every prediction was "Setosa".** Training scaled the inputs with a `StandardScaler`, but the scaler was never saved. The server sent raw centimetre values to a model trained on scaled values. When I tested that model on raw inputs, it predicted Setosa for every flower (33% accuracy, the same as guessing).
+2. **Predictions were mostly wrong.** Training scaled the inputs with a `StandardScaler`, but the scaler was never saved. The server sent raw centimetre values to a model trained on scaled values. I ran the original training script 6 times and fed each model raw values from the test set, as the server does: accuracy was 33–63%, and in 5 of the 6 runs the model put almost every flower into a single species (usually Virginica).
 3. **Compose ignored the Dockerfile.** Both containers started from a bare `python:3.10-slim` image and **pip-installed TensorFlow every time they started**. The model was passed between them with shell `cp` commands.
 4. **Editing the code reinstalled TensorFlow.** The Dockerfile copied `main.py` *before* `pip install`, so any code change threw away Docker's cached install.
 5. **It ran as root, used Flask's debug server, and had no healthcheck.** Docker had no way to know whether the server was working.
@@ -48,29 +48,30 @@ I ran the original lab unchanged first (commit `a054063`). It had these problems
 | # | Change | Files | What it does |
 |---|---|---|---|
 | 1 | **Two pinned requirement files** and a `.dockerignore` | `requirements-train.txt`, `requirements-serve.txt`, `.dockerignore` | Each stage installs only what it needs, at fixed versions. `.dockerignore` keeps local files (including any locally trained model) out of the images. |
-| 2 | **Scaling inside the model** | `src/model_training.py` | A Keras `Normalization` layer replaces the `StandardScaler`, so the scaling is saved inside the model file and can't be skipped. This fixes the "everything is Setosa" bug. |
+| 2 | **Scaling inside the model** | `src/model_training.py` | A Keras `Normalization` layer replaces the `StandardScaler`, so the scaling is saved inside the model file and can't be skipped. This fixes the scaling bug. |
 | 3 | **Quality gate during the build** | `src/model_training.py`, `Dockerfile` | Training uses separate train/validation/test splits, a fixed seed and early stopping. If test accuracy is below 0.90 (`MIN_TEST_ACC`), the script exits with code 1, so `docker build` fails and **no image is made**. |
 | 4 | **Smaller serving runtime (LiteRT)** | `src/model_training.py`, `src/main.py`, `Dockerfile` | Training also exports `iris.tflite`, checks that it gives the same answer as the Keras model on every test row, and checks that raw cm values for a known Setosa come back as Setosa. Only that file is copied into the serving image. |
-| 5 | **Server fixes** | `src/main.py` | Port 8080 (mapped to 80 on your computer), a `/health` endpoint, JSON or form input, input checks that return `400` errors, and gunicorn instead of the Flask debug server |
+| 5 | **Server fixes** | `src/main.py` | Port 8080 (mapped to 80 on your computer). `/` now shows the prediction form (it was a welcome message). A `/health` endpoint. `/predict` takes JSON or form input, returns a `confidence` with the species, and rejects bad input with a `400` error. gunicorn instead of the Flask debug server. |
 | 6 | **Dockerfile rebuilt** | `Dockerfile` | `python:3.11-slim` base, dependencies installed before the code is copied (so code edits rebuild in under a second), a non-root `app` user, and a `HEALTHCHECK` that calls `/health` every 10 seconds |
 | 7 | **Compose rebuilt** | `docker-compose.yml` | Builds from the Dockerfile instead of installing at start-up. Trainer → volume → server, using `depends_on` conditions: the server starts only if training succeeds, and the smoke test starts only once the server is healthy. The volume is mounted **read-only** in the server. |
 | 8 | **Smoke test** | `tests/smoke_test.py` | Checks `/health`, one flower of each species, and that a bad request gets a `400`. It uses only the Python standard library. |
 | 9 | **CI** | `.github/workflows/docker.yml` | On every push and pull request, GitHub Actions builds both images, starts the stack, waits for healthy, runs the smoke test and prints the image size |
+| 10 | **Housekeeping** | `Dockerfile`, `.gitignore`, `HOWTO` | Renamed `dockerfile` to the standard `Dockerfile`. Added a `.gitignore` so locally trained models aren't committed. Removed `HOWTO` (two out-of-date commands); this README replaces it. |
 
 ### Before and after (measured)
 
 | | Original | After |
 |---|---|---|
 | Server reachable at http://localhost | No | Yes |
-| Accuracy on raw cm input | 33% (always "Setosa") | 93.3% on the held-out test set |
-| Serving image size | 4.15 GB | **408 MB** |
-| Server memory use while running | about 1 GB (with full TensorFlow) | **78 MB** |
-| Rebuild after editing `main.py` | 180 s (reinstalls TensorFlow) | **0.8 s** |
+| Accuracy on the server's raw cm input | 33–63% over 6 runs | 93.3% on the held-out test set |
+| Serving image size (original `dockerfile`) | 4.15 GB | **408 MB** |
+| Rebuild after editing `main.py` (original `dockerfile`) | 180 s (reinstalls TensorFlow) | **0.8 s** |
+| Server memory use while running | not measured | **78 MB** (about 1 GB when it served with full TensorFlow) |
 | Runs as | root | `app` (non-root) |
 | Healthcheck | none | healthy about 6 s after starting |
 | Bad model can be served | Yes | No: the build or the trainer fails first |
 
-Measured on an Apple Silicon Mac with Docker 29.8.2. The memory figure for "Original" was measured on an intermediate version of this lab that still served with full TensorFlow.
+Measured on an Apple Silicon Mac with Docker 29.8.2. The image size and rebuild time for the original come from building its `dockerfile` with `docker build`; its `docker-compose.yml` didn't use that file. The original accuracy runs used its training script unchanged, on TensorFlow 2.21 instead of 2.15. The "about 1 GB" memory figure is from a step in this lab that still served with full TensorFlow, before the switch to LiteRT.
 
 ## Project structure
 
@@ -114,6 +115,8 @@ You do **not** need Python, TensorFlow or Flask on your computer. They are insta
 | Flask / gunicorn (serve image only) | 3.1.3 / 27.0.1 |
 
 Tested on macOS (Apple Silicon) and on GitHub's Ubuntu x86 runners.
+
+**Windows users:** run the commands below in **WSL** (Windows Subsystem for Linux) or **Git Bash**. A few of them use `grep` and `$?`, which PowerShell doesn't have.
 
 ## Setup
 
@@ -174,6 +177,8 @@ PASS predict Virginica (got Virginica)
 PASS missing fields -> 400
 0 failure(s)
 ```
+
+Plain `docker compose up -d` also works. It starts all three services in order, including the smoke test, and `docker compose logs smoke-test` shows the result. Steps 1 and 3 do the same thing in two parts, so you can see each part finish.
 
 **4. Use the web page:** open <http://localhost>, enter four measurements in cm and click **ANALYZE**. For example, `5.1, 3.5, 1.4, 0.2` gives **SETOSA** and `6.3, 3.3, 6.0, 2.5` gives **VIRGINICA**.
 
